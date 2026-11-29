@@ -841,6 +841,9 @@ impl PopupMenu {
             Some(index) => {
                 let item = self.menu_items.get(index);
                 match item {
+                    // A disabled item does nothing on confirm or click.
+                    Some(PopupMenuItem::Item { disabled: true, .. })
+                    | Some(PopupMenuItem::ElementItem { disabled: true, .. }) => {}
                     Some(PopupMenuItem::Item {
                         handler, action, ..
                     }) => {
@@ -1516,6 +1519,41 @@ mod tests {
             });
         });
     }
+    #[gpui::test]
+    fn confirm_ignores_disabled_items(cx: &mut gpui::TestAppContext) {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let (_, cx) = cx.add_window_view(|_, _| gpui::Empty);
+        let disabled_calls = Rc::new(Cell::new(0));
+        let enabled_calls = Rc::new(Cell::new(0));
+        cx.update(|window, cx| {
+            let (d, e) = (disabled_calls.clone(), enabled_calls.clone());
+            let menu = PopupMenu::build(window, cx, move |menu, _, _| {
+                menu.item(
+                    PopupMenuItem::new("Disabled")
+                        .disabled(true)
+                        .on_click(move |_, _, _| d.set(d.get() + 1)),
+                )
+                .item(
+                    PopupMenuItem::new("Enabled")
+                        .on_click(move |_, _, _| e.set(e.get() + 1)),
+                )
+            });
+            menu.update(cx, |menu, cx| {
+                menu.selected_index = Some(0);
+                menu.confirm(&Confirm { secondary: false }, window, cx);
+                menu.on_click(0, window, cx);
+            });
+            assert_eq!(disabled_calls.get(), 0);
+            menu.update(cx, |menu, cx| {
+                menu.selected_index = Some(1);
+                menu.confirm(&Confirm { secondary: false }, window, cx);
+            });
+            assert_eq!(enabled_calls.get(), 1);
+        });
+    }
+
     #[gpui::test]
     fn popup_menu_item_a11y_label_uses_visible_label(cx: &mut gpui::TestAppContext) {
         let submenu = cx.update(|cx| cx.new(|cx| PopupMenu::new(cx)));
