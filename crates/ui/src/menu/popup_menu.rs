@@ -44,6 +44,7 @@ pub enum PopupMenuItem {
         action: Option<Box<dyn Action>>,
         // For link item
         handler: Option<Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>>,
+        inset: bool,
     },
     /// A menu item with custom element render.
     ElementItem {
@@ -53,6 +54,7 @@ pub enum PopupMenuItem {
         action: Option<Box<dyn Action>>,
         render: Box<dyn Fn(&mut Window, &mut App) -> AnyElement + 'static>,
         handler: Option<Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>>,
+        inset: bool,
     },
     /// A submenu item that opens another popup menu.
     ///
@@ -62,6 +64,7 @@ pub enum PopupMenuItem {
         label: SharedString,
         disabled: bool,
         menu: Entity<PopupMenu>,
+        inset: bool,
     },
 }
 
@@ -78,6 +81,7 @@ impl PopupMenuItem {
             action: None,
             is_link: false,
             handler: None,
+            inset: false,
         }
     }
 
@@ -95,6 +99,7 @@ impl PopupMenuItem {
             action: None,
             render: Box::new(move |window, cx| builder(window, cx).into_any_element()),
             handler: None,
+            inset: false,
         }
     }
 
@@ -106,6 +111,7 @@ impl PopupMenuItem {
             label: label.into(),
             disabled: false,
             menu,
+            inset: false,
         }
     }
 
@@ -191,6 +197,24 @@ impl PopupMenuItem {
         self
     }
 
+    /// Indent the menu item by one icon column, to show it as a sub-option of
+    /// the item above it. Only the padding changes: the label, the accessible
+    /// name, the check mark, the disabled style and the keyboard navigation
+    /// stay the same.
+    ///
+    /// Only works for [`PopupMenuItem::Item`], [`PopupMenuItem::ElementItem`] and [`PopupMenuItem::Submenu`].
+    pub fn inset(mut self, inset: bool) -> Self {
+        match &mut self {
+            PopupMenuItem::Item { inset: i, .. }
+            | PopupMenuItem::ElementItem { inset: i, .. }
+            | PopupMenuItem::Submenu { inset: i, .. } => {
+                *i = inset;
+            }
+            _ => {}
+        }
+        self
+    }
+
     /// Add a click handler for the menu item.
     ///
     /// Only works for [`PopupMenuItem::Item`] and [`PopupMenuItem::ElementItem`].
@@ -222,6 +246,7 @@ impl PopupMenuItem {
             action: None,
             is_link: true,
             handler: Some(Rc::new(move |_, _, cx| cx.open_url(&href))),
+            inset: false,
         }
     }
 
@@ -257,6 +282,16 @@ impl PopupMenuItem {
                 icon.is_some() || (check_side.is_left() && *checked)
             }
             PopupMenuItem::Submenu { icon, .. } => icon.is_some(),
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn is_inset(&self) -> bool {
+        match self {
+            PopupMenuItem::Item { inset, .. }
+            | PopupMenuItem::ElementItem { inset, .. }
+            | PopupMenuItem::Submenu { inset, .. } => *inset,
             _ => false,
         }
     }
@@ -809,7 +844,11 @@ impl PopupMenu {
         if let Some(ix) = self.selected_index {
             if let Some(item) = self.menu_items.get(ix) {
                 return match item {
-                    PopupMenuItem::Submenu { menu, disabled: false, .. } => Some(menu.clone()),
+                    PopupMenuItem::Submenu {
+                        menu,
+                        disabled: false,
+                        ..
+                    } => Some(menu.clone()),
                     _ => None,
                 };
             }
@@ -1189,6 +1228,8 @@ impl PopupMenu {
         let selected = self.selected_index == Some(ix);
         const EDGE_PADDING: Pixels = px(4.);
         const INNER_PADDING: Pixels = px(8.);
+        // The width of the icon column: an xsmall icon and its gap.
+        const INSET: Pixels = px(16.);
 
         let is_submenu = matches!(item, PopupMenuItem::Submenu { .. });
         let group_name = format!("{}:item-{}", cx.entity().entity_id(), ix);
@@ -1203,6 +1244,7 @@ impl PopupMenu {
             .text_sm()
             .py_0()
             .px(INNER_PADDING)
+            .when(item.is_inset(), |this| this.pl(INNER_PADDING + INSET))
             .rounded(radius)
             .items_center()
             .selected(selected)
@@ -1321,6 +1363,7 @@ impl PopupMenu {
                 label,
                 menu,
                 disabled,
+                ..
             } => this
                 .selected(selected)
                 .disabled(*disabled)
@@ -1485,7 +1528,6 @@ impl Render for PopupMenu {
 mod tests {
     use super::*;
 
-
     #[gpui::test]
     fn owned_submenus_preserve_disabled_state(cx: &mut gpui::TestAppContext) {
         let (_, cx) = cx.add_window_view(|_, _| gpui::Empty);
@@ -1493,26 +1535,39 @@ mod tests {
             let menu = PopupMenu::build(window, cx, |menu, window, cx| {
                 menu.with_menu_items(
                     [
-                        OwnedMenuItem::Submenu(gpui::OwnedMenu { name: "Disabled".into(), items: vec![], disabled: true }),
-                        OwnedMenuItem::Submenu(gpui::OwnedMenu { name: "Enabled".into(), items: vec![], disabled: false }),
+                        OwnedMenuItem::Submenu(gpui::OwnedMenu {
+                            name: "Disabled".into(),
+                            items: vec![],
+                            disabled: true,
+                        }),
+                        OwnedMenuItem::Submenu(gpui::OwnedMenu {
+                            name: "Enabled".into(),
+                            items: vec![],
+                            disabled: false,
+                        }),
                     ],
                     window,
                     cx,
                 )
             });
             menu.update(cx, |menu, cx| {
-            for (index, expected) in [true, false].into_iter().enumerate() {
-                let item = &menu.menu_items[index];
-                let PopupMenuItem::Submenu { disabled, menu: child, .. } = item else {
-                    panic!("expected stock submenu");
-                };
-                assert_eq!(*disabled, expected);
-                assert_eq!(item.is_clickable(), !expected);
-                assert!(child.read(cx).parent_menu.is_some());
-                assert_eq!(child.read(cx).priority, menu.priority + 1);
-                menu.selected_index = Some(index);
-                assert_eq!(menu.active_submenu().is_some(), !expected);
-            }
+                for (index, expected) in [true, false].into_iter().enumerate() {
+                    let item = &menu.menu_items[index];
+                    let PopupMenuItem::Submenu {
+                        disabled,
+                        menu: child,
+                        ..
+                    } = item
+                    else {
+                        panic!("expected stock submenu");
+                    };
+                    assert_eq!(*disabled, expected);
+                    assert_eq!(item.is_clickable(), !expected);
+                    assert!(child.read(cx).parent_menu.is_some());
+                    assert_eq!(child.read(cx).priority, menu.priority + 1);
+                    menu.selected_index = Some(index);
+                    assert_eq!(menu.active_submenu().is_some(), !expected);
+                }
             });
             menu.update(cx, |menu, _| {
                 menu.selected_index = None;
@@ -1535,10 +1590,7 @@ mod tests {
                         .disabled(true)
                         .on_click(move |_, _, _| d.set(d.get() + 1)),
                 )
-                .item(
-                    PopupMenuItem::new("Enabled")
-                        .on_click(move |_, _, _| e.set(e.get() + 1)),
-                )
+                .item(PopupMenuItem::new("Enabled").on_click(move |_, _, _| e.set(e.get() + 1)))
             });
             menu.update(cx, |menu, cx| {
                 menu.selected_index = Some(0);
@@ -1573,5 +1625,58 @@ mod tests {
         );
         assert_eq!(PopupMenuItem::separator().a11y_label(), None);
         assert_eq!(PopupMenuItem::element(|_, _| div()).a11y_label(), None);
+    }
+
+    #[gpui::test]
+    fn an_inset_item_keeps_its_label_and_state(cx: &mut gpui::TestAppContext) {
+        let submenu = cx.update(|cx| cx.new(|cx| PopupMenu::new(cx)));
+
+        let item = PopupMenuItem::new("Sub-option")
+            .checked(true)
+            .disabled(true)
+            .inset(true);
+        assert!(item.is_inset());
+        assert_eq!(item.a11y_label(), Some("Sub-option".into()));
+        assert!(item.is_checked());
+        assert!(!item.is_clickable());
+        assert!(!PopupMenuItem::new("Option").is_inset());
+
+        let submenu = PopupMenuItem::submenu("More", submenu).inset(true);
+        assert!(submenu.is_inset());
+        assert_eq!(submenu.a11y_label(), Some("More".into()));
+        assert!(submenu.is_clickable());
+
+        assert!(PopupMenuItem::element(|_, _| div()).inset(true).is_inset());
+        assert!(!PopupMenuItem::separator().inset(true).is_inset());
+    }
+
+    #[gpui::test]
+    fn an_inset_item_is_indented_by_one_icon_column(cx: &mut gpui::TestAppContext) {
+        struct Harness(Entity<PopupMenu>);
+        impl Render for Harness {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().w(px(300.)).child(self.0.clone())
+            }
+        }
+        fn element_item(id: &'static str) -> PopupMenuItem {
+            PopupMenuItem::element(move |_, _| div().debug_selector(move || id.into()).child(id))
+        }
+
+        cx.update(crate::theme::init);
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let menu = PopupMenu::build(window, cx, |menu, _, _| {
+                menu.check_side(Side::Right)
+                    .item(element_item("option"))
+                    .item(element_item("sub-option").inset(true).disabled(true))
+                    .item(element_item("checked-sub-option").inset(true).checked(true))
+            });
+            Harness(menu)
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let option = cx.debug_bounds("option").unwrap();
+        let sub_option = cx.debug_bounds("sub-option").unwrap();
+        let checked = cx.debug_bounds("checked-sub-option").unwrap();
+        assert_eq!(sub_option.left() - option.left(), px(16.));
+        assert_eq!(checked.left(), sub_option.left());
     }
 }
