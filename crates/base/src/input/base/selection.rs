@@ -31,6 +31,32 @@ impl<M: InputModeKind> InputBaseState<M> {
         cx.notify()
     }
 
+    /// Where a double-click at `offset` selects a word. A double-click past
+    /// the end of a visual line selects the last word of that line, as in
+    /// the text fields of macOS and Windows: the press lands on the space
+    /// that a soft wrap leaves at the line's end, on its line break or at
+    /// the end of the text, and those select nothing useful. A double-click
+    /// on the space between two words still selects that space, as there.
+    pub(super) fn double_click_word_offset(&self, offset: usize) -> usize {
+        if self.masked {
+            return offset;
+        }
+        let offset = self.text.clip_offset(offset, Bias::Left);
+        let lines = self.display_map.wrap_line_ranges();
+        let line = lines
+            .iter()
+            .find(|line| line.start <= offset && offset < line.end)
+            .or_else(|| lines.iter().find(|line| line.end == offset));
+        match line {
+            Some(line) => TextSelector::last_word_offset_past_line_end(
+                &self.text,
+                line.start..line.end,
+                offset,
+            ),
+            None => offset,
+        }
+    }
+
     /// Select the line at the given offset on triple-click.
     ///
     /// The offset is the UTF-8 offset.
@@ -59,6 +85,41 @@ impl TextSelector {
         start..end
     }
 
+    /// The offset of the last character that is not white space in
+    /// `line` before `offset`, when only white space follows `offset` in
+    /// `line` (a press past the line's end); else `offset`.
+    pub(crate) fn last_word_offset_past_line_end(
+        text: &Rope,
+        line: Range<usize>,
+        offset: usize,
+    ) -> usize {
+        let end = line.end.min(text.len());
+        if offset > end || offset < line.start {
+            return offset;
+        }
+        let mut position = offset;
+        for c in text.chars_at(offset) {
+            if position >= end {
+                break;
+            }
+            if !c.is_whitespace() {
+                return offset;
+            }
+            position += c.len_utf8();
+        }
+        let mut position = offset;
+        for c in text.chars_at(offset).reversed() {
+            if position <= line.start {
+                break;
+            }
+            if !c.is_whitespace() {
+                return position - c.len_utf8();
+            }
+            position -= c.len_utf8();
+        }
+        offset
+    }
+
     /// Select a word in the given text at the specified offset.
     ///
     /// The offset is the UTF-8 offset.
@@ -81,6 +142,47 @@ impl TextSelector {
 mod tests {
     use super::*;
     use ropey::Rope;
+
+    #[test]
+    fn a_press_past_a_line_end_selects_the_last_word_of_the_line() {
+        // Visual lines "The " and "contractor will" (a soft wrap after the
+        // space), then a line break and "pour".
+        let rope = Rope::from("The contractor will\npour");
+        let first = 0..4;
+        let second = 4..19;
+        // On the space the soft wrap leaves: "The".
+        assert_eq!(
+            TextSelector::last_word_offset_past_line_end(&rope, first.clone(), 3),
+            2
+        );
+        // At the line break: "will".
+        assert_eq!(
+            TextSelector::last_word_offset_past_line_end(&rope, second.clone(), 19),
+            18
+        );
+        // At the end of the text: "pour".
+        assert_eq!(
+            TextSelector::last_word_offset_past_line_end(&rope, 20..24, 24),
+            23
+        );
+        // On the space between two words, which stays the space.
+        assert_eq!(
+            TextSelector::last_word_offset_past_line_end(&rope, second, 14),
+            14
+        );
+        // In a word.
+        assert_eq!(
+            TextSelector::last_word_offset_past_line_end(&rope, first, 1),
+            1
+        );
+        let range = |offset| {
+            TextSelector::word_range(
+                &rope,
+                TextSelector::last_word_offset_past_line_end(&rope, 0..4, offset),
+            )
+        };
+        assert_eq!(range(3), Some(0..3));
+    }
 
     #[test]
     fn test_word_range() {

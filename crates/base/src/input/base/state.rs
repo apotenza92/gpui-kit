@@ -354,6 +354,9 @@ pub struct InputBaseState<M: InputModeKind> {
     pub(super) searchable: bool,
     pub(super) replaceable: bool,
     pub(super) soft_wrap: bool,
+    /// Whether lines are laid out at the text style's line height as given,
+    /// not rounded to a whole pixel ([`Self::set_exact_line_height`]).
+    pub(super) exact_line_height: bool,
     pub(super) wrapping_indent: WrappingIndent,
     pub(super) scroll_beyond_last_line: Option<usize>,
     pub(super) cursor_surrounding_lines: Option<usize>,
@@ -530,6 +533,32 @@ impl InputPresentation {
 impl<M: InputModeKind> EventEmitter<InputEvent> for InputBaseState<M> {}
 
 impl<M: InputModeKind> InputBaseState<M> {
+    /// Lays the lines out at the text style's line height as given, with
+    /// `true`, or rounded to a whole pixel as GPUI rounds it, with `false`
+    /// (the default). An application uses it when the lines must line up
+    /// with text drawn elsewhere at that line height: a rounded height puts
+    /// each line a fraction of a pixel off, and the error grows line by
+    /// line.
+    pub fn set_exact_line_height(&mut self, exact: bool, cx: &mut Context<Self>) {
+        if self.exact_line_height != exact {
+            self.exact_line_height = exact;
+            cx.notify();
+        }
+    }
+
+    /// The line height to lay the lines out at in `window`'s current text
+    /// style (see [`Self::set_exact_line_height`]).
+    pub(super) fn layout_line_height(&self, window: &Window) -> Pixels {
+        if self.exact_line_height {
+            let style = window.text_style();
+            style
+                .line_height
+                .to_pixels(style.font_size, window.rem_size())
+        } else {
+            window.line_height()
+        }
+    }
+
     #[doc(hidden)]
     pub fn cursor_layout(&self) -> Option<(Bounds<Pixels>, Pixels)> {
         let layout = self.last_layout.as_ref()?;
@@ -669,6 +698,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             wrapping_indent: WrappingIndent::default(),
             scroll_beyond_last_line: None,
             cursor_surrounding_lines: None,
+            exact_line_height: false,
             blink_cursor,
             undo_manager,
             selected_range: Selection::default(),
@@ -1802,6 +1832,7 @@ impl<M: InputModeKind> InputBaseState<M> {
 
         // Double click to select word
         if event.button == MouseButton::Left && event.click_count == 2 {
+            let offset = self.double_click_word_offset(offset);
             self.select_word(offset, window, cx);
             return;
         }
@@ -1896,7 +1927,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             .last_layout
             .as_ref()
             .map(|layout| layout.line_height)
-            .unwrap_or(window.line_height());
+            .unwrap_or_else(|| self.layout_line_height(window));
         let delta = event.delta.pixel_delta(line_height);
 
         let old_offset = self.scroll_handle.offset();

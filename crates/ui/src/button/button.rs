@@ -555,6 +555,9 @@ impl RenderOnce for Button {
             _ => self.size,
         };
         let has_content = self.icon.is_some() || self.label.is_some() || !children.is_empty();
+        // The pointer left the window in one jump (Windows): GPUI keeps it
+        // over this button, so its hover style would stay.
+        let hover_shown = crate::global_state::hover_styles_shown(window, cx);
 
         let focus_handle = window
             .use_keyed_state(self.id.clone(), cx, |_, cx| cx.focus_handle())
@@ -639,7 +642,7 @@ impl RenderOnce for Button {
                     .when(normal_style.underline, |this| this.text_decoration_1())
                     // A loading button keeps its normal colors, but must not react
                     // to the pointer, it is not waiting for another click.
-                    .when(interactive, |this| {
+                    .when(interactive && hover_shown, |this| {
                         this.hover(|this| {
                             let hover_style = style.hovered(self.outline, cx);
                             this.bg(hover_style.bg)

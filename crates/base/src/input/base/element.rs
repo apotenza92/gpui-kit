@@ -2202,7 +2202,7 @@ impl<M: InputModeKind> Element for TextElement<M> {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let state = self.state.read(cx);
-        let line_height = window.line_height();
+        let line_height = state.layout_line_height(window);
 
         let mut style = Style::default();
         style.size.width = relative(1.).into();
@@ -2303,7 +2303,7 @@ impl<M: InputModeKind> Element for TextElement<M> {
         }
 
         let state = self.state.read(cx);
-        let line_height = window.line_height();
+        let line_height = state.layout_line_height(window);
 
         let (visible_range, visible_buffer_lines, visible_top) =
             self.calculate_visible_range(&state, line_height, bounds.size.height);
@@ -2760,7 +2760,7 @@ impl<M: InputModeKind> Element for TextElement<M> {
         );
 
         // Paint multi line text
-        let line_height = window.line_height();
+        let line_height = self.state.read(cx).layout_line_height(window);
         let origin = bounds.origin;
 
         let invisible_top_padding = prepaint.last_layout.visible_top;

@@ -150,3 +150,104 @@ impl RenderOnce for Textarea {
             .refine_style(&self.style)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use gpui::{
+        AppContext as _, Context, Entity, IntoElement, Modifiers, MouseButton, MouseDownEvent,
+        MouseUpEvent, ParentElement as _, Pixels, Render, Styled as _, TestAppContext,
+        VisualTestContext, Window, div, point, px,
+    };
+
+    use super::{Textarea, TextareaState};
+
+    struct Harness {
+        state: Entity<TextareaState>,
+        line_height: Pixels,
+    }
+
+    impl Render for Harness {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                Textarea::new(&self.state)
+                    .appearance(false)
+                    .bordered(false)
+                    .size_full()
+                    .text_size(px(12.))
+                    .line_height(self.line_height),
+            )
+        }
+    }
+
+    fn open<'a>(
+        cx: &'a mut TestAppContext,
+        text: &str,
+        line_height: Pixels,
+    ) -> (Entity<TextareaState>, &'a mut VisualTestContext) {
+        cx.update(crate::init);
+        let mut state = None;
+        let text = text.to_owned();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let textarea = cx.new(|cx| TextareaState::new(window, cx).default_value(text));
+            state = Some(textarea.clone());
+            Harness {
+                state: textarea,
+                line_height,
+            }
+        });
+        let state = state.unwrap();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        (state, cx)
+    }
+
+    /// GPUI rounds a line height to a whole pixel. Exact, the lines lie at
+    /// the line height given, so they line up with text drawn at it
+    /// elsewhere, however many lines there are.
+    #[gpui::test]
+    fn an_exact_line_height_is_not_rounded(cx: &mut TestAppContext) {
+        let (state, cx) = open(cx, "one\ntwo", px(13.8));
+        assert_eq!(cx.read(|cx| state.read(cx).line_height()), Some(px(14.)));
+        state.update(cx, |state, cx| state.set_exact_line_height(true, cx));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(cx.read(|cx| state.read(cx).line_height()), Some(px(13.8)));
+    }
+
+    fn double_click(cx: &mut VisualTestContext, at: gpui::Point<Pixels>) {
+        for click_count in [1, 2] {
+            cx.simulate_event(MouseDownEvent {
+                position: at,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+                click_count,
+                first_mouse: false,
+            });
+            cx.simulate_event(MouseUpEvent {
+                position: at,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+                click_count,
+            });
+        }
+    }
+
+    /// A double-click past the end of a line selects the line's last word,
+    /// not the space or line break there; one on the space between two
+    /// words selects that space, as in the text fields of macOS and
+    /// Windows.
+    #[gpui::test]
+    fn a_double_click_past_a_line_end_selects_its_last_word(cx: &mut TestAppContext) {
+        let (state, cx) = open(cx, "The     contractor\nwill place", px(20.));
+        let selected =
+            |cx: &mut VisualTestContext| cx.read(|cx| state.read(cx).selected_text().to_string());
+        // Far right of the first line, past "contractor".
+        double_click(cx, point(px(400.), px(10.)));
+        assert_eq!(selected(cx), "contractor");
+        // Far right of the last line, past the end of the text.
+        double_click(cx, point(px(400.), px(30.)));
+        assert_eq!(selected(cx), "place");
+        // On the spaces between "The" and "contractor" (each character is
+        // 7.2 px wide in the test text system).
+        double_click(cx, point(px(5.5 * 7.2), px(10.)));
+        assert_eq!(selected(cx), "     ");
+    }
+}

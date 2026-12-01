@@ -272,11 +272,18 @@ impl ComponentTooltip {
     }
 }
 
-// ── Internal managed tooltip trait ──────────────────────────────────────────
+// ── Managed tooltip trait ───────────────────────────────────────────────────
 
-pub(crate) trait ManagedTooltipExt:
-    StatefulInteractiveElement + crate::ElementExt + Sized
-{
+/// A tooltip that the window's tooltip overlay ([`Root`]) shows, for any
+/// stateful element, as a [`crate::button::Button`]'s tooltip is shown.
+///
+/// Use it in place of GPUI's own `tooltip` on a `div`. The overlay hides
+/// the tooltip when the pointer leaves the trigger or the window, and a
+/// hover that a new layout begins under a still pointer (after a resize)
+/// waits for the pointer to move. GPUI's own tooltip does neither.
+pub trait ManagedTooltipExt: StatefulInteractiveElement + crate::ElementExt + Sized {
+    /// Shows the tooltip that `build_tooltip` builds while the pointer is
+    /// over this element.
     fn managed_tooltip(
         self,
         build_tooltip: impl Fn(&mut Window, &mut App) -> AnyView + 'static,
@@ -284,6 +291,8 @@ pub(crate) trait ManagedTooltipExt:
         self.managed_tooltip_with_placement(None, build_tooltip)
     }
 
+    /// [`Self::managed_tooltip`] placed on `placement`'s side of the
+    /// element where it fits.
     fn managed_tooltip_at(
         self,
         placement: Placement,
@@ -292,6 +301,8 @@ pub(crate) trait ManagedTooltipExt:
         self.managed_tooltip_with_placement(Some(placement), build_tooltip)
     }
 
+    /// [`Self::managed_tooltip`], placed on `preferred_placement`'s side
+    /// where it is given and fits.
     fn managed_tooltip_with_placement(
         self,
         preferred_placement: Option<Placement>,
