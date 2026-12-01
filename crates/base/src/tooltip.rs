@@ -1,9 +1,10 @@
 use std::{rc::Rc, time::Duration};
 
 use gpui::{
-    AnyElement, AnyView, App, Bounds, Context, Div, ElementId, InteractiveElement, IntoElement,
-    ParentElement, Pixels, Render, RenderOnce, Role, Stateful, StatefulInteractiveElement, Styled,
-    Task, Window, deferred, div, prelude::FluentBuilder as _, px,
+    AnyElement, AnyView, App, Bounds, Context, DispatchPhase, Div, ElementId, InteractiveElement,
+    IntoElement, MouseMoveEvent, ParentElement, Pixels, Render, RenderOnce, Role, Stateful,
+    StatefulInteractiveElement, Styled, Task, Window, canvas, deferred, div,
+    prelude::FluentBuilder as _, px,
 };
 
 use crate::{Placement, Positioner};
@@ -220,6 +221,22 @@ impl TooltipOverlay {
         self.request_hide(window, cx);
     }
 
+    /// Hides the tooltip, or drops the one waiting to show, once the
+    /// pointer is outside its trigger. A trigger that is removed or moved
+    /// while the pointer is over it sends no hover end, so the pointer's
+    /// next move checks the trigger's last bounds here.
+    pub fn hide_if_pointer_left(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pointer = window.mouse_position();
+        let trigger = self
+            .content
+            .as_ref()
+            .map(|content| content.trigger_bounds)
+            .or(self.pending_bounds);
+        if self.hide_task.is_none() && trigger.is_some_and(|bounds| !bounds.contains(&pointer)) {
+            self.request_hide(window, cx);
+        }
+    }
+
     pub fn hide(&mut self, cx: &mut Context<Self>) {
         let changed = self.content.is_some()
             || self.previous_bounds.is_some()
@@ -247,8 +264,27 @@ impl Default for TooltipOverlay {
 
 impl Render for TooltipOverlay {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // While a tooltip shows or waits to show, each pointer move checks
+        // that the pointer is still over its trigger.
+        let pointer_check = (self.content.is_some() || self.pending_bounds.is_some()).then(|| {
+            let overlay = cx.entity().downgrade();
+            canvas(
+                |_, _, _| {},
+                move |_, _, window, _| {
+                    let overlay = overlay.clone();
+                    window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
+                        if phase != DispatchPhase::Bubble {
+                            return;
+                        }
+                        let _ = overlay.update(cx, |overlay, cx| {
+                            overlay.hide_if_pointer_left(window, cx);
+                        });
+                    });
+                },
+            )
+        });
         let Some(content) = self.content.as_ref() else {
-            return div().into_any_element();
+            return div().children(pointer_check).into_any_element();
         };
         let view = (content.build)(window, cx);
         let transition = match (self.is_switching, self.previous_bounds) {
@@ -262,7 +298,7 @@ impl Render for TooltipOverlay {
             },
         };
         let rendered = (self.renderer)(view, transition, window, cx);
-        deferred(
+        let rendered = deferred(
             TooltipPositioner::new(content.trigger_bounds)
                 .when_some(content.preferred_placement, |this, placement| {
                     this.placement(placement)
@@ -270,7 +306,11 @@ impl Render for TooltipOverlay {
                 .child(rendered),
         )
         .with_priority(TOOLTIP_PRIORITY)
-        .into_any_element()
+        .into_any_element();
+        div()
+            .child(rendered)
+            .children(pointer_check)
+            .into_any_element()
     }
 }
 
