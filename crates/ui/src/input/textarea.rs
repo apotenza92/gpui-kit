@@ -250,4 +250,60 @@ mod tests {
         double_click(cx, point(px(5.5 * 7.2), px(10.)));
         assert_eq!(selected(cx), "     ");
     }
+
+    /// In narrow soft-wrapped text, a press anywhere right of a visual
+    /// line's last word, over the space the wrap leaves or out to the text
+    /// area's edge, belongs to that line: a double-click selects the word,
+    /// and a click puts the caret after it on the same line.
+    #[gpui::test]
+    fn a_press_right_of_a_soft_wrapped_line_stays_on_that_line(cx: &mut TestAppContext) {
+        let text = "The contractor will place the formwork";
+        let (state, cx) = open(cx, text, px(20.));
+        // Visual lines "The ", "contractor ", "will place ", "the formwork".
+        let breaker: crate::input::LineBreaker = std::rc::Rc::new(|line: &str| {
+            ["contractor", "will", "the "]
+                .iter()
+                .filter_map(|word| line.find(word))
+                .collect()
+        });
+        state.update(cx, |state, cx| state.set_line_breaker(Some(breaker), cx));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(
+            cx.read(|cx| state.read(cx).wrapped_line_ranges()),
+            vec![0..4, 4..15, 15..26, 26..38]
+        );
+        let selected =
+            |cx: &mut VisualTestContext| cx.read(|cx| state.read(cx).selected_text().to_string());
+        let place_end = text.find("place").unwrap() + "place".len();
+        // Each character is 7.2 px wide in the test text system, after a
+        // 10 px padding: over the wrap space after "place", just past it,
+        // and far right. The third line's middle is 8 + 50 px down.
+        let x = |characters: f32| 10. + characters * 7.2;
+        let y = px(58.);
+        for x in [x(10.5), x(11.5), x(15.), 400.] {
+            double_click(cx, point(px(x), y));
+            assert_eq!(selected(cx), "place", "a double-click at x {x}");
+            cx.simulate_event(MouseDownEvent {
+                position: point(px(x), y),
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            });
+            cx.simulate_event(MouseUpEvent {
+                position: point(px(x), y),
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+            });
+            assert_eq!(
+                cx.read(|cx| state.read(cx).selected_range()),
+                place_end..place_end,
+                "a click at x {x}"
+            );
+        }
+        // The space between "will" and "place" stays a space.
+        double_click(cx, point(px(x(4.5)), y));
+        assert_eq!(selected(cx), " ");
+    }
 }
