@@ -2,8 +2,8 @@ use std::{rc::Rc, time::Duration};
 
 use gpui::{
     AnyElement, AnyView, App, Bounds, Context, DispatchPhase, Div, ElementId, InteractiveElement,
-    IntoElement, MouseMoveEvent, ParentElement, Pixels, Render, RenderOnce, Role, Stateful,
-    StatefulInteractiveElement, Styled, Task, Window, canvas, deferred, div,
+    IntoElement, MouseExitEvent, MouseMoveEvent, ParentElement, Pixels, Render, RenderOnce, Role,
+    Size, Stateful, StatefulInteractiveElement, Styled, Task, Window, canvas, deferred, div,
     prelude::FluentBuilder as _, px,
 };
 
@@ -104,6 +104,14 @@ pub struct TooltipOverlay {
     show_task: Option<Task<()>>,
     hide_task: Option<Task<()>>,
     renderer: TooltipRenderer,
+    /// The window's size when the trigger asked; a resize lays the window
+    /// out again, so the tooltip hides.
+    viewport_size: Option<Size<Pixels>>,
+    /// Whether the trigger reported its paint since it asked
+    /// ([`Self::note_trigger_painted`]), and whether it did in the frame
+    /// being drawn.
+    trigger_reports_paint: bool,
+    trigger_painted: bool,
 }
 
 impl TooltipOverlay {
@@ -119,6 +127,9 @@ impl TooltipOverlay {
             show_task: None,
             hide_task: None,
             renderer: Rc::new(|view, _, _, _| div().child(view).into_any_element()),
+            viewport_size: None,
+            trigger_reports_paint: false,
+            trigger_painted: false,
         }
     }
 
@@ -142,6 +153,9 @@ impl TooltipOverlay {
         cx: &mut Context<Self>,
     ) {
         self.hide_task = None;
+        self.viewport_size = Some(window.viewport_size());
+        self.trigger_reports_paint = false;
+        self.trigger_painted = false;
         let was_visible = self.content.is_some();
         if was_visible || self.had_recent_tooltip {
             self.previous_bounds = self.content.as_ref().map(|content| content.trigger_bounds);
@@ -237,6 +251,47 @@ impl TooltipOverlay {
         }
     }
 
+    /// The bounds of the trigger whose tooltip shows or waits to show.
+    fn trigger_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.content
+            .as_ref()
+            .map(|content| content.trigger_bounds)
+            .or(self.pending_bounds)
+    }
+
+    /// Whether a tooltip shows or waits to show.
+    pub fn is_active(&self) -> bool {
+        self.trigger_bounds().is_some()
+    }
+
+    /// Records that a trigger painted at `bounds` in the frame being drawn.
+    /// A trigger calls it each time it is laid out. Once its trigger has
+    /// reported, a frame that does not paint it where it asked from (it is
+    /// no longer drawn, or it moved) hides the tooltip.
+    pub fn note_trigger_painted(&mut self, bounds: Bounds<Pixels>) {
+        if self.trigger_bounds() == Some(bounds) {
+            self.trigger_reports_paint = true;
+            self.trigger_painted = true;
+        }
+    }
+
+    /// After each frame drawn while a tooltip shows or waits to show: hides
+    /// it when the window changed size, or when its trigger reports its
+    /// paint and was not painted where it asked from.
+    fn check_drawn_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_active() {
+            return;
+        }
+        let resized = self
+            .viewport_size
+            .is_some_and(|size| size != window.viewport_size());
+        let trigger_gone = self.trigger_reports_paint && !self.trigger_painted;
+        self.trigger_painted = false;
+        if resized || trigger_gone {
+            self.hide(cx);
+        }
+    }
+
     pub fn hide(&mut self, cx: &mut Context<Self>) {
         let changed = self.content.is_some()
             || self.previous_bounds.is_some()
@@ -250,6 +305,9 @@ impl TooltipOverlay {
         self.is_switching = false;
         self.show_task = None;
         self.hide_task = None;
+        self.viewport_size = None;
+        self.trigger_reports_paint = false;
+        self.trigger_painted = false;
         if changed {
             cx.notify();
         }
@@ -265,19 +323,34 @@ impl Default for TooltipOverlay {
 impl Render for TooltipOverlay {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // While a tooltip shows or waits to show, each pointer move checks
-        // that the pointer is still over its trigger.
-        let pointer_check = (self.content.is_some() || self.pending_bounds.is_some()).then(|| {
+        // that the pointer is still over its trigger, the pointer leaving
+        // the window hides it, and after each frame drawn the trigger and
+        // the window's size are checked.
+        let pointer_check = self.is_active().then(|| {
             let overlay = cx.entity().downgrade();
             canvas(
                 |_, _, _| {},
-                move |_, _, window, _| {
-                    let overlay = overlay.clone();
+                move |_, _, window, cx| {
+                    let moved = overlay.clone();
                     window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
                         if phase != DispatchPhase::Bubble {
                             return;
                         }
-                        let _ = overlay.update(cx, |overlay, cx| {
+                        let _ = moved.update(cx, |overlay, cx| {
                             overlay.hide_if_pointer_left(window, cx);
+                        });
+                    });
+                    let exited = overlay.clone();
+                    window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx| {
+                        if phase != DispatchPhase::Bubble {
+                            return;
+                        }
+                        let _ = exited.update(cx, |overlay, cx| overlay.hide(cx));
+                    });
+                    let drawn = overlay.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = drawn.update(cx, |overlay, cx| {
+                            overlay.check_drawn_frame(window, cx);
                         });
                     });
                 },
@@ -442,6 +515,104 @@ mod tests {
             assert!(tooltip.show_task.is_none());
             assert!(tooltip.pending_bounds.is_none());
         });
+    }
+
+    /// A window whose view is the overlay, with a tooltip shown for the
+    /// trigger at `trigger` under the pointer.
+    fn shown_tooltip(
+        trigger: Bounds<Pixels>,
+        cx: &mut gpui::TestAppContext,
+    ) -> (gpui::Entity<TooltipOverlay>, &mut gpui::VisualTestContext) {
+        let (state, cx) = cx.add_window_view(|_, _| TooltipOverlay::new());
+        cx.simulate_mouse_move(point(px(10.), px(10.)), None, gpui::Modifiers::default());
+        cx.update(|window, cx| {
+            state.update(cx, |tooltip, cx| {
+                tooltip.had_recent_tooltip = true;
+                tooltip.request_show(
+                    TooltipRequest::new(trigger, |_, cx| cx.new(|_| gpui::Empty).into()),
+                    window,
+                    cx,
+                );
+            });
+        });
+        (state, cx)
+    }
+
+    /// One frame: the trigger painted at `painted`, or not at all.
+    fn frame(
+        state: &gpui::Entity<TooltipOverlay>,
+        cx: &mut gpui::VisualTestContext,
+        painted: Option<Bounds<Pixels>>,
+    ) {
+        cx.update(|window, cx| {
+            state.update(cx, |tooltip, cx| {
+                if let Some(bounds) = painted {
+                    tooltip.note_trigger_painted(bounds);
+                }
+                tooltip.check_drawn_frame(window, cx);
+            });
+        });
+    }
+
+    fn shown(state: &gpui::Entity<TooltipOverlay>, cx: &mut gpui::VisualTestContext) -> bool {
+        cx.update(|_, cx| state.read(cx).content.is_some())
+    }
+
+    /// A trigger painted where it asked from keeps its tooltip; one that
+    /// never reports its paint keeps the pointer checks alone.
+    #[gpui::test]
+    fn a_painted_trigger_keeps_its_tooltip(cx: &mut gpui::TestAppContext) {
+        let trigger = bounds(0., 0., 20., 20.);
+        let (state, cx) = shown_tooltip(trigger, cx);
+        frame(&state, cx, None);
+        assert!(shown(&state, cx), "a trigger that never reports");
+        frame(&state, cx, Some(trigger));
+        frame(&state, cx, Some(trigger));
+        assert!(shown(&state, cx));
+    }
+
+    /// A trigger that reported its paint and is not painted in a frame, or
+    /// is painted elsewhere (the layout changed under the pointer), hides
+    /// its tooltip.
+    #[gpui::test]
+    fn a_trigger_no_longer_painted_hides_its_tooltip(cx: &mut gpui::TestAppContext) {
+        let trigger = bounds(0., 0., 20., 20.);
+        let (state, cx) = shown_tooltip(trigger, cx);
+        frame(&state, cx, Some(trigger));
+        frame(&state, cx, None);
+        assert!(!shown(&state, cx));
+    }
+
+    #[gpui::test]
+    fn a_trigger_painted_elsewhere_hides_its_tooltip(cx: &mut gpui::TestAppContext) {
+        let trigger = bounds(0., 0., 20., 20.);
+        let (state, cx) = shown_tooltip(trigger, cx);
+        frame(&state, cx, Some(trigger));
+        frame(&state, cx, Some(bounds(40., 0., 20., 20.)));
+        assert!(!shown(&state, cx));
+    }
+
+    /// A resize of the window hides the tooltip.
+    #[gpui::test]
+    fn a_resize_hides_the_tooltip(cx: &mut gpui::TestAppContext) {
+        let (state, cx) = shown_tooltip(bounds(0., 0., 20., 20.), cx);
+        cx.simulate_resize(size(px(320.), px(240.)));
+        frame(&state, cx, None);
+        assert!(!shown(&state, cx));
+    }
+
+    /// The pointer leaving the window hides the tooltip.
+    #[gpui::test]
+    fn the_pointer_leaving_the_window_hides_the_tooltip(cx: &mut gpui::TestAppContext) {
+        let (state, cx) = shown_tooltip(bounds(0., 0., 20., 20.), cx);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(shown(&state, cx));
+        cx.simulate_event(MouseExitEvent {
+            position: point(px(-5.), px(10.)),
+            pressed_button: None,
+            modifiers: gpui::Modifiers::default(),
+        });
+        assert!(!shown(&state, cx));
     }
 
     #[test]

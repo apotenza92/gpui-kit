@@ -301,8 +301,15 @@ pub(crate) trait ManagedTooltipExt:
         let trigger_bounds_cell: Rc<Cell<Bounds<Pixels>>> = Rc::new(Cell::new(Bounds::default()));
         let bounds_writer = trigger_bounds_cell.clone();
 
-        self.on_prepaint(move |bounds, _, _| {
+        self.on_prepaint(move |bounds, window, cx| {
             bounds_writer.set(bounds);
+            // A tooltip shown for this trigger hides in a frame that does
+            // not paint the trigger where it asked from.
+            if let Some(overlay) = Root::tooltip_overlay(window, cx)
+                && overlay.read(cx).is_active()
+            {
+                overlay.update(cx, |overlay, _| overlay.note_trigger_painted(bounds));
+            }
         })
         .on_hover({
             let trigger_bounds_cell = trigger_bounds_cell.clone();

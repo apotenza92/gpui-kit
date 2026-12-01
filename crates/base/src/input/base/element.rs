@@ -3937,7 +3937,10 @@ mod tests {
             vec![0, 4, 14]
         );
         assert!(was_word);
-        assert_eq!(accessibility_word_starts("more", &mut was_word), vec![]);
+        assert_eq!(
+            accessibility_word_starts("more", &mut was_word),
+            Vec::<u8>::new()
+        );
         assert_eq!(accessibility_word_starts(" next", &mut was_word), vec![1]);
     }
 
