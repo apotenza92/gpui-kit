@@ -5125,6 +5125,28 @@ impl<M: crate::input::MultiLineMode> InputBaseState<M> {
         cx.notify();
     }
 
+    /// Breaks soft-wrapped lines where `line_breaker` says, in place of the
+    /// width-based wrap, or by width again with `None`. It takes effect only
+    /// while soft wrap is on. Setting the same `Rc` again does nothing; a new
+    /// one wraps the text again.
+    pub fn set_line_breaker(
+        &mut self,
+        line_breaker: Option<crate::input::LineBreaker>,
+        cx: &mut Context<Self>,
+    ) {
+        self.display_map.set_line_breaker(line_breaker, cx);
+        if self.is_multi_line() {
+            self.mode.update_auto_grow(&self.display_map);
+        }
+        cx.notify();
+    }
+
+    /// The byte range in the text of each soft-wrapped visual line, in
+    /// order, without the `\n` that ends a buffer line.
+    pub fn wrapped_line_ranges(&self) -> Vec<std::ops::Range<usize>> {
+        self.display_map.wrap_line_ranges()
+    }
+
     /// Set how soft-wrapped continuation lines are indented, default is [`WrappingIndent::Same`]
     #[doc(hidden)]
     pub fn wrapping_indent(mut self, wrapping_indent: WrappingIndent) -> Self {

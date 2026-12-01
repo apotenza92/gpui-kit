@@ -2,8 +2,8 @@ use std::{rc::Rc, time::Duration};
 
 use gpui::{
     AnyElement, AnyView, App, Bounds, Context, DispatchPhase, Div, ElementId, InteractiveElement,
-    IntoElement, MouseExitEvent, MouseMoveEvent, ParentElement, Pixels, Render, RenderOnce, Role,
-    Size, Stateful, StatefulInteractiveElement, Styled, Task, Window, canvas, deferred, div,
+    IntoElement, MouseExitEvent, MouseMoveEvent, ParentElement, Pixels, Point, Render, RenderOnce,
+    Role, Size, Stateful, StatefulInteractiveElement, Styled, Task, Window, canvas, deferred, div,
     prelude::FluentBuilder as _, px,
 };
 
@@ -112,6 +112,19 @@ pub struct TooltipOverlay {
     /// being drawn.
     trigger_reports_paint: bool,
     trigger_painted: bool,
+    /// Whether the pointer was over the window in the last frame drawn
+    /// while a tooltip showed or waited to show. Windows reports the
+    /// pointer leaving the window only as a change of this state, with no
+    /// `MouseExitEvent`, so a change to not hovered hides the tooltip.
+    window_hovered: Option<bool>,
+    /// The window's size at the last pointer move. A hover that begins at a
+    /// different size began because the window was laid out again under a
+    /// still pointer, not because the pointer moved onto the trigger.
+    moved_viewport_size: Option<Size<Pixels>>,
+    /// A request held because the window was laid out again under a still
+    /// pointer ([`Self::request_show`]), and where the pointer was: its
+    /// show delay starts when the pointer moves within its trigger.
+    held: Option<(TooltipRequest, Point<Pixels>)>,
 }
 
 impl TooltipOverlay {
@@ -130,6 +143,9 @@ impl TooltipOverlay {
             viewport_size: None,
             trigger_reports_paint: false,
             trigger_painted: false,
+            window_hovered: None,
+            moved_viewport_size: None,
+            held: None,
         }
     }
 
@@ -146,12 +162,27 @@ impl TooltipOverlay {
         self.epoch
     }
 
+    /// Shows the tooltip of the trigger the pointer entered: at once when a
+    /// tooltip showed a moment ago, else after the show delay.
+    ///
+    /// A hover that begins after the window changed size, with no pointer
+    /// move since, comes from the new layout putting a trigger under a still
+    /// pointer. Its request is held: its show delay starts only when the
+    /// pointer next moves within the trigger.
     pub fn request_show(
         &mut self,
         content: TooltipRequest,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .moved_viewport_size
+            .is_some_and(|size| size != window.viewport_size())
+        {
+            self.held = Some((content, window.mouse_position()));
+            return;
+        }
+        self.held = None;
         self.hide_task = None;
         self.viewport_size = Some(window.viewport_size());
         self.trigger_reports_paint = false;
@@ -229,10 +260,57 @@ impl TooltipOverlay {
             .as_ref()
             .map(|content| content.trigger_bounds)
             .or(self.pending_bounds);
+        if self
+            .held
+            .as_ref()
+            .is_some_and(|(held, _)| held.trigger_bounds == trigger_bounds)
+        {
+            self.held = None;
+        }
         if requested.is_some_and(taken_over) {
             return;
         }
         self.request_hide(window, cx);
+    }
+
+    /// Notes a pointer move, before any trigger sees it. A held request
+    /// ([`Self::request_show`]) starts its show delay when the pointer moved
+    /// and is still within its trigger, and is dropped when the pointer left
+    /// the trigger.
+    fn note_pointer_moved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.moved_viewport_size = Some(window.viewport_size());
+        let pointer = window.mouse_position();
+        let Some((held, held_at)) = self.held.take() else {
+            return;
+        };
+        if pointer == held_at {
+            self.held = Some((held, held_at));
+        } else if held.trigger_bounds.contains(&pointer) {
+            self.request_show(held, window, cx);
+        }
+    }
+
+    /// Whether a request waits for the pointer to move
+    /// ([`Self::request_show`]).
+    pub fn is_holding(&self) -> bool {
+        self.held.is_some()
+    }
+
+    /// Gives the request a trigger makes in the frame being drawn, so that
+    /// a tooltip that shows, or waits for the pointer to move, for a trigger
+    /// at the same bounds shows that trigger's current content.
+    pub fn offer_current_request(&mut self, request: TooltipRequest) {
+        let bounds = request.trigger_bounds;
+        if let Some(content) = self.content.as_mut()
+            && content.trigger_bounds == bounds
+        {
+            content.build = request.build.clone();
+        }
+        if let Some((held, _)) = self.held.as_mut()
+            && held.trigger_bounds == bounds
+        {
+            *held = request;
+        }
     }
 
     /// Hides the tooltip, or drops the one waiting to show, once the
@@ -279,15 +357,28 @@ impl TooltipOverlay {
     /// it when the window changed size, or when its trigger reports its
     /// paint and was not painted where it asked from.
     fn check_drawn_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.check_frame(window.viewport_size(), window.is_window_hovered(), cx);
+    }
+
+    /// [`Self::check_drawn_frame`] for a frame drawn at `viewport_size`,
+    /// with the pointer over the window (`window_hovered`) or not. It also
+    /// hides the tooltip when the pointer left the window since the last
+    /// frame.
+    fn check_frame(
+        &mut self,
+        viewport_size: Size<Pixels>,
+        window_hovered: bool,
+        cx: &mut Context<Self>,
+    ) {
         if !self.is_active() {
             return;
         }
-        let resized = self
-            .viewport_size
-            .is_some_and(|size| size != window.viewport_size());
+        let resized = self.viewport_size.is_some_and(|size| size != viewport_size);
         let trigger_gone = self.trigger_reports_paint && !self.trigger_painted;
+        let left_window = self.window_hovered == Some(true) && !window_hovered;
         self.trigger_painted = false;
-        if resized || trigger_gone {
+        self.window_hovered = Some(window_hovered);
+        if resized || trigger_gone || left_window {
             self.hide(cx);
         }
     }
@@ -308,6 +399,7 @@ impl TooltipOverlay {
         self.viewport_size = None;
         self.trigger_reports_paint = false;
         self.trigger_painted = false;
+        self.window_hovered = None;
         if changed {
             cx.notify();
         }
@@ -326,11 +418,28 @@ impl Render for TooltipOverlay {
         // that the pointer is still over its trigger, the pointer leaving
         // the window hides it, and after each frame drawn the trigger and
         // the window's size are checked.
-        let pointer_check = self.is_active().then(|| {
+        //
+        // Every pointer move is noted first, before any trigger sees it, so
+        // that a hover begun by a new layout under a still pointer waits
+        // for the pointer to move.
+        let active = self.is_active();
+        let pointer_check = {
             let overlay = cx.entity().downgrade();
             canvas(
                 |_, _, _| {},
                 move |_, _, window, cx| {
+                    let noted = overlay.clone();
+                    window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
+                        if phase != DispatchPhase::Capture {
+                            return;
+                        }
+                        let _ = noted.update(cx, |overlay, cx| {
+                            overlay.note_pointer_moved(window, cx);
+                        });
+                    });
+                    if !active {
+                        return;
+                    }
                     let moved = overlay.clone();
                     window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
                         if phase != DispatchPhase::Bubble {
@@ -355,9 +464,9 @@ impl Render for TooltipOverlay {
                     });
                 },
             )
-        });
+        };
         let Some(content) = self.content.as_ref() else {
-            return div().children(pointer_check).into_any_element();
+            return div().child(pointer_check).into_any_element();
         };
         let view = (content.build)(window, cx);
         let transition = match (self.is_switching, self.previous_bounds) {
@@ -382,7 +491,7 @@ impl Render for TooltipOverlay {
         .into_any_element();
         div()
             .child(rendered)
-            .children(pointer_check)
+            .child(pointer_check)
             .into_any_element()
     }
 }
@@ -613,6 +722,111 @@ mod tests {
             modifiers: gpui::Modifiers::default(),
         });
         assert!(!shown(&state, cx));
+    }
+
+    /// The pointer leaving the window on Windows, which reports it only as
+    /// the window no longer being hovered (no `MouseExitEvent`), hides the
+    /// tooltip in the next frame drawn.
+    #[gpui::test]
+    fn the_window_losing_the_pointer_hides_the_tooltip(cx: &mut gpui::TestAppContext) {
+        let trigger = bounds(0., 0., 20., 20.);
+        let (state, cx) = shown_tooltip(trigger, cx);
+        let viewport = cx.update(|window, _| window.viewport_size());
+        let frame_hovered = |hovered: bool, cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| {
+                state.update(cx, |tooltip, cx| {
+                    tooltip.note_trigger_painted(trigger);
+                    tooltip.check_frame(viewport, hovered, cx);
+                })
+            });
+        };
+        frame_hovered(true, cx);
+        frame_hovered(true, cx);
+        assert!(shown(&state, cx), "the pointer is over the window");
+        frame_hovered(false, cx);
+        assert!(!shown(&state, cx), "the pointer left the window");
+
+        // A window never reported as hovered (macOS reports an inactive
+        // window so) keeps its tooltip.
+        cx.update(|window, cx| {
+            state.update(cx, |tooltip, cx| {
+                tooltip.had_recent_tooltip = true;
+                tooltip.request_show(
+                    TooltipRequest::new(trigger, |_, cx| cx.new(|_| gpui::Empty).into()),
+                    window,
+                    cx,
+                );
+            })
+        });
+        frame_hovered(false, cx);
+        frame_hovered(false, cx);
+        assert!(shown(&state, cx));
+    }
+
+    /// After a resize, a trigger laid out under the still pointer shows no
+    /// tooltip until the pointer moves within it; then its show delay
+    /// starts, with the trigger's current content.
+    #[gpui::test]
+    fn a_hover_begun_by_a_resize_waits_for_the_pointer_to_move(cx: &mut gpui::TestAppContext) {
+        let (state, cx) = cx.add_window_view(|_, _| TooltipOverlay::new());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.simulate_mouse_move(point(px(10.), px(10.)), None, gpui::Modifiers::default());
+        cx.simulate_resize(size(px(320.), px(240.)));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let trigger = bounds(0., 0., 20., 20.);
+        let shows = std::rc::Rc::new(std::cell::Cell::new(""));
+        let request = |text: &'static str| {
+            let shows = shows.clone();
+            TooltipRequest::new(trigger, move |_, cx| {
+                shows.set(text);
+                cx.new(|_| gpui::Empty).into()
+            })
+        };
+        cx.update(|window, cx| {
+            state.update(cx, |tooltip, cx| {
+                tooltip.request_show(request("stale"), window, cx);
+            })
+        });
+        cx.update(|_, cx| {
+            let tooltip = state.read(cx);
+            assert!(!tooltip.is_active(), "no show delay starts");
+            assert!(tooltip.is_holding());
+        });
+        cx.executor().advance_clock(SHOW_DELAY * 2);
+        cx.run_until_parked();
+        assert!(
+            !shown(&state, cx),
+            "no tooltip opens without a pointer move"
+        );
+
+        // The trigger paints again with what it shows now.
+        cx.update(|_, cx| {
+            state.update(cx, |tooltip, _| {
+                tooltip.offer_current_request(request("current"))
+            })
+        });
+        cx.simulate_mouse_move(point(px(12.), px(10.)), None, gpui::Modifiers::default());
+        cx.update(|_, cx| assert!(state.read(cx).is_active(), "the show delay starts"));
+        cx.executor().advance_clock(SHOW_DELAY * 2);
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(shown(&state, cx));
+        assert_eq!(shows.get(), "current");
+
+        // A held request is dropped when the pointer moves off its trigger.
+        cx.update(|_, cx| state.update(cx, |tooltip, cx| tooltip.hide(cx)));
+        cx.simulate_resize(size(px(300.), px(240.)));
+        cx.update(|window, cx| {
+            state.update(cx, |tooltip, cx| {
+                tooltip.request_show(request("stale"), window, cx);
+            })
+        });
+        cx.simulate_mouse_move(point(px(100.), px(100.)), None, gpui::Modifiers::default());
+        cx.update(|_, cx| {
+            let tooltip = state.read(cx);
+            assert!(!tooltip.is_holding());
+            assert!(!tooltip.is_active());
+        });
     }
 
     #[test]

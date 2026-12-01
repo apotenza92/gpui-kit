@@ -301,32 +301,42 @@ pub(crate) trait ManagedTooltipExt:
         let trigger_bounds_cell: Rc<Cell<Bounds<Pixels>>> = Rc::new(Cell::new(Bounds::default()));
         let bounds_writer = trigger_bounds_cell.clone();
 
+        let make_request = {
+            let build_tooltip = build_tooltip.clone();
+            move |bounds: Bounds<Pixels>| {
+                let build = build_tooltip.clone();
+                let request = BaseTooltipRequest::new(bounds, move |window, cx| build(window, cx));
+                match preferred_placement {
+                    Some(placement) => request.placement(placement),
+                    None => request,
+                }
+            }
+        };
+        let current_request = make_request.clone();
         self.on_prepaint(move |bounds, window, cx| {
             bounds_writer.set(bounds);
             // A tooltip shown for this trigger hides in a frame that does
-            // not paint the trigger where it asked from.
-            if let Some(overlay) = Root::tooltip_overlay(window, cx)
-                && overlay.read(cx).is_active()
-            {
-                overlay.update(cx, |overlay, _| overlay.note_trigger_painted(bounds));
+            // not paint the trigger where it asked from, and shows what the
+            // trigger shows now.
+            if let Some(overlay) = Root::tooltip_overlay(window, cx) {
+                let overlay_state = overlay.read(cx);
+                if overlay_state.is_active() || overlay_state.is_holding() {
+                    let request = current_request(bounds);
+                    overlay.update(cx, |overlay, _| {
+                        overlay.note_trigger_painted(bounds);
+                        overlay.offer_current_request(request);
+                    });
+                }
             }
         })
         .on_hover({
             let trigger_bounds_cell = trigger_bounds_cell.clone();
-            let build_tooltip = build_tooltip.clone();
             move |hovered, window, cx| {
                 if let Some(overlay) = Root::tooltip_overlay(window, cx) {
                     if *hovered {
                         let bounds = trigger_bounds_cell.get();
+                        let request = make_request(bounds);
                         overlay.update(cx, |o: &mut BaseTooltipOverlay, cx| {
-                            let build = build_tooltip.clone();
-                            let request = BaseTooltipRequest::new(bounds, move |window, cx| {
-                                build(window, cx)
-                            });
-                            let request = match preferred_placement {
-                                Some(placement) => request.placement(placement),
-                                None => request,
-                            };
                             o.request_show(request, window, cx);
                         });
                     } else {

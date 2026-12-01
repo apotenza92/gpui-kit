@@ -10,7 +10,7 @@ use gpui::{App, Font, Pixels};
 use ropey::Rope;
 
 use super::fold_map::FoldMap;
-use super::text_wrapper::{LineItem, TextWrapper, WrapDisplayPoint, WrappingIndent};
+use super::text_wrapper::{LineBreaker, LineItem, TextWrapper, WrapDisplayPoint, WrappingIndent};
 use super::{BufferPoint, WrapPoint};
 use crate::input::RopeExt;
 
@@ -118,6 +118,16 @@ impl WrapMap {
     /// Set the wrapping indent mode for continuation lines.
     pub(super) fn set_wrapping_indent(&mut self, wrapping_indent: WrappingIndent, cx: &mut App) {
         self.wrapper.set_wrapping_indent(wrapping_indent, cx);
+    }
+
+    /// Set the line breaker of wrapped lines.
+    pub(super) fn set_line_breaker(&mut self, line_breaker: Option<LineBreaker>, cx: &mut App) {
+        self.wrapper.set_line_breaker(line_breaker, cx);
+    }
+
+    /// The byte range of each wrap row.
+    pub(super) fn display_line_ranges(&self) -> Vec<Range<usize>> {
+        self.wrapper.display_line_ranges()
     }
 
     /// Set font parameters

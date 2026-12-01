@@ -11,7 +11,7 @@ use ropey::Rope;
 
 use super::fold_map::FoldMap;
 use super::folding::FoldRange;
-pub use super::text_wrapper::WrappingIndent;
+pub use super::text_wrapper::{LineBreaker, WrappingIndent};
 use super::text_wrapper::{LineItem, WrapDisplayPoint};
 use super::wrap_map::WrapMap;
 use super::{BufferPoint, DisplayPoint};
@@ -235,6 +235,18 @@ impl DisplayMap {
     pub fn set_wrapping_indent(&mut self, wrapping_indent: WrappingIndent, cx: &mut App) {
         self.wrap_map.set_wrapping_indent(wrapping_indent, cx);
         self.rebuild_fold_projection();
+    }
+
+    /// Set the [`LineBreaker`] that breaks soft-wrapped lines, or `None` for
+    /// the width-based wrap.
+    pub fn set_line_breaker(&mut self, line_breaker: Option<LineBreaker>, cx: &mut App) {
+        self.wrap_map.set_line_breaker(line_breaker, cx);
+        self.rebuild_fold_projection();
+    }
+
+    /// The byte range in the text of each wrap row, folded or not.
+    pub fn wrap_line_ranges(&self) -> Vec<Range<usize>> {
+        self.wrap_map.display_line_ranges()
     }
 
     /// Set font parameters

@@ -25,6 +25,16 @@ pub enum WrappingIndent {
     Same,
 }
 
+/// Where a soft-wrapped line breaks, in place of the width-based wrap: given
+/// one buffer line (no `\n`), the byte offsets at which each of its visual
+/// lines after the first starts. Offsets that are not char boundaries
+/// strictly inside the line, or that do not increase, are ignored.
+///
+/// Set one when the text must break exactly where another layout breaks it
+/// (for example a document's saved appearance), whatever font the editor
+/// shows it in.
+pub type LineBreaker = std::rc::Rc<dyn Fn(&str) -> Vec<usize>>;
+
 /// A line with soft wrapped lines info.
 #[derive(Debug, Clone)]
 pub(crate) struct LineItem {
@@ -149,6 +159,8 @@ pub(crate) struct TextWrapper {
     wrapping_indent: WrappingIndent,
     /// The lines by split \n
     pub(crate) lines: SumTree<LineItem>,
+    /// Breaks each wrapped line in place of the width-based wrap.
+    line_breaker: Option<LineBreaker>,
 
     _initialized: bool,
 }
@@ -163,8 +175,38 @@ impl TextWrapper {
             wrap_width,
             wrapping_indent: WrappingIndent::default(),
             lines: SumTree::new(&()),
+            line_breaker: None,
             _initialized: false,
         }
+    }
+
+    /// Sets the [`LineBreaker`] that breaks wrapped lines, or `None` for the
+    /// width-based wrap, and wraps the text again.
+    pub(crate) fn set_line_breaker(&mut self, line_breaker: Option<LineBreaker>, cx: &mut App) {
+        let same = match (&self.line_breaker, &line_breaker) {
+            (None, None) => true,
+            (Some(old), Some(new)) => std::rc::Rc::ptr_eq(old, new),
+            _ => false,
+        };
+        if same {
+            return;
+        }
+        self.line_breaker = line_breaker;
+        self.update_all(&self.text.clone(), cx);
+    }
+
+    /// The byte range in the text of each visual line, in order. A range
+    /// does not include the `\n` that ends its buffer line.
+    pub(crate) fn display_line_ranges(&self) -> Vec<Range<usize>> {
+        let mut ranges = Vec::with_capacity(self.len());
+        let mut offset = 0;
+        for line in self.iter_lines() {
+            for range in &line.wrapped_lines {
+                ranges.push(offset + range.start..offset + range.end);
+            }
+            offset += line.len() + 1;
+        }
+        ranges
     }
 
     #[inline]
@@ -290,6 +332,12 @@ impl TextWrapper {
         new_text: &Rope,
         cx: &mut App,
     ) {
+        if let Some(line_breaker) = self.line_breaker.clone() {
+            self._update(changed_text, range, new_text, &mut |line_str, _| {
+                breaker_boundaries(&line_breaker, line_str)
+            });
+            return;
+        }
         let mut line_wrapper = cx
             .text_system()
             .line_wrapper(self.font.clone(), self.font_size);
@@ -814,6 +862,23 @@ impl LineLayout {
     }
 }
 
+/// The wrap boundaries `line_breaker` gives for `line`: increasing char
+/// boundaries strictly inside it.
+fn breaker_boundaries(line_breaker: &LineBreaker, line: &str) -> Vec<gpui::Boundary> {
+    let mut last = 0;
+    line_breaker(line)
+        .into_iter()
+        .filter(|&ix| {
+            let keep = ix > last && ix < line.len() && line.is_char_boundary(ix);
+            if keep {
+                last = ix;
+            }
+            keep
+        })
+        .map(|ix| gpui::Boundary { ix, next_indent: 0 })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1116,6 +1181,27 @@ mod tests {
         assert_eq!(wrapper.wrap_row_to_buffer_line(2), 1);
         assert_eq!(wrapper.wrap_row_to_buffer_line(3), 2);
         assert_eq!(wrapper.wrap_row_to_buffer_line(4), 2);
+    }
+
+    #[test]
+    fn a_line_breaker_sets_where_wrapped_lines_break() {
+        let mut wrapper = TextWrapper::new(test_font(), px(14.), Some(px(10.)));
+        let text = Rope::from("the bar sizes\nsite");
+        // Breaks before each word after the first, with one offset out of
+        // order and one past the end, which are ignored.
+        let line_breaker: LineBreaker = Rc::new(|line: &str| match line {
+            "the bar sizes" => vec![4, 2, 8, 40],
+            _ => Vec::new(),
+        });
+        wrapper.line_breaker = Some(line_breaker.clone());
+        wrapper._update(&text, &(0..text.len()), &text, &mut |line, _| {
+            breaker_boundaries(&line_breaker, line)
+        });
+        assert_eq!(
+            wrapper.display_line_ranges(),
+            vec![0..4, 4..8, 8..13, 14..18]
+        );
+        assert_eq!(wrapper.len(), 4);
     }
 
     #[test]
