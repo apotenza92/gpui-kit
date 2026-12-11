@@ -202,6 +202,7 @@ pub struct Button {
     dropdown_caret: bool,
     size: Size,
     compact: bool,
+    hover_highlight: bool,
     tooltip: Option<(
         SharedString,
         Option<(Rc<Box<dyn gpui::Action>>, Option<SharedString>)>,
@@ -254,6 +255,7 @@ impl Button {
             on_hover: None,
             loading: false,
             compact: false,
+            hover_highlight: true,
             outline: false,
             loading_icon: None,
             dropdown_caret: false,
@@ -402,6 +404,16 @@ impl Button {
     /// Set the button to compact mode, then padding will be reduced.
     pub fn compact(mut self) -> Self {
         self.compact = true;
+        self
+    }
+
+    /// Whether the background changes while the pointer is over the
+    /// button, default true. Turn it off for a button that shows its state
+    /// by its content alone (an icon that changes with a setting), where the
+    /// hover background reads as the selected state. The pressed background
+    /// still shows.
+    pub fn hover_highlight(mut self, hover_highlight: bool) -> Self {
+        self.hover_highlight = hover_highlight;
         self
     }
 
@@ -643,11 +655,13 @@ impl RenderOnce for Button {
                     // A loading button keeps its normal colors, but must not react
                     // to the pointer, it is not waiting for another click.
                     .when(interactive && hover_shown, |this| {
-                        this.hover(|this| {
-                            let hover_style = style.hovered(self.outline, cx);
-                            this.bg(hover_style.bg)
-                                .border_color(hover_style.border)
-                                .text_color(hover_style.fg)
+                        this.when(self.hover_highlight, |this| {
+                            this.hover(|this| {
+                                let hover_style = style.hovered(self.outline, cx);
+                                this.bg(hover_style.bg)
+                                    .border_color(hover_style.border)
+                                    .text_color(hover_style.fg)
+                            })
                         })
                         .active(|this| {
                             let active_style = style.active(self.outline, cx);
@@ -1532,6 +1546,7 @@ mod tests {
             .tab_stop(true)
             .dropdown_caret(false)
             .rounded(ButtonRounded::Medium)
+            .hover_highlight(false)
             .on_click(|_, _, _| {});
 
         assert_eq!(button.label, Some("Save Changes".into()));
@@ -1548,6 +1563,8 @@ mod tests {
         assert!(button.tab_stop);
         assert!(!button.dropdown_caret);
         assert!(matches!(button.rounded, ButtonRounded::Medium));
+        assert!(!button.hover_highlight);
+        assert!(Button::new("default").hover_highlight);
     }
 
     #[test]
