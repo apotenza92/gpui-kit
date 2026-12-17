@@ -1824,19 +1824,6 @@ impl<M: InputModeKind> InputBaseState<M> {
             return;
         }
 
-        // Triple click to select line
-        if event.button == MouseButton::Left && event.click_count >= 3 {
-            self.select_line(offset, window, cx);
-            return;
-        }
-
-        // Double click to select word
-        if event.button == MouseButton::Left && event.click_count == 2 {
-            let offset = self.double_click_word_offset(offset);
-            self.select_word(offset, window, cx);
-            return;
-        }
-
         // Show Mouse context menu
         if event.button == MouseButton::Right {
             if self.enable_context_menu {
@@ -1848,11 +1835,26 @@ impl<M: InputModeKind> InputBaseState<M> {
             return;
         }
 
-        if event.modifiers.shift {
+        if event.button == MouseButton::Left && event.click_count >= 3 {
+            self.select_line(offset, window, cx);
+        } else if event.button == MouseButton::Left && event.click_count == 2 {
+            let offset = self.double_click_word_offset(offset);
+            self.select_word(offset, window, cx);
+        } else if event.modifiers.shift {
             self.select_to(offset, cx);
         } else {
-            self.move_to(offset, None, cx)
+            self.move_to(offset, None, cx);
         }
+
+        // The pointer already targets a visible row. Keep it under the pointer
+        // even when the caret would normally request surrounding lines.
+        if self.wraps_plain_text() {
+            self.deferred_scroll_offset = Some(self.scroll_handle.offset());
+        }
+    }
+
+    fn wraps_plain_text(&self) -> bool {
+        self.is_multi_line() && !self.is_code_editor() && self.soft_wrap
     }
 
     pub(super) fn on_mouse_up(
@@ -2559,7 +2561,17 @@ impl<M: InputModeKind> InputBaseState<M> {
                 .and_then(|layout| layout.textarea_rotation)
                 .map(|rotation| rotation.to_local(event.position))
                 .unwrap_or(event.position);
-            let delta = AutoScroll::compute_delta(local_position.y, self.input_bounds);
+            // The editor's inner scroll zone can cover a whole line in a
+            // small textarea. Only scroll a wrapped field beyond its edge.
+            let delta = if self.wraps_plain_text()
+                && local_position.y >= self.input_bounds.top()
+                && local_position.y <= self.input_bounds.bottom()
+            {
+                self.deferred_scroll_offset = Some(self.scroll_handle.offset());
+                None
+            } else {
+                AutoScroll::compute_delta(local_position.y, self.input_bounds)
+            };
             // Input's ScrollHandle uses negative-y-is-down; negate the positive-towards-bottom delta.
             let scroll_delta = delta.map(|d| -d);
             self.auto_scroll.set(scroll_delta, cx, |delta, state, cx| {
